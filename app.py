@@ -254,39 +254,129 @@ with tab1:
 
 # --- Tab 2: 价格影响洞察 ---
 with tab2:
-    st.subheader("特征价格模型 (HPM) 洞察")
-    st.write("分析各因素对房价的隐含溢价。特征重要性由随机森林在**真实成交数据**上训练得到，"
-             "数值越高表示该特征对成交单价的解释力越强。")
+    st.subheader("价格影响因素洞察")
+    st.write("用真实成交数据对比不同特征分组的均价，直观看出每个因素让房价差多少。")
 
-    col_a, col_b = st.columns(2)
-    with col_a:
-        importance_map = importance_from_pack(model_pack)
-        if importance_map:
-            features = list(importance_map.keys())
-            importance = list(importance_map.values())
-            chart_title = "特征对成交单价的贡献度（真实数据训练）"
+    # 价格口径优先用成交单价；无成交价时降级为挂牌单价
+    price_col = "成交单价(元/㎡)" if has_deal else "挂牌单价(元/㎡)"
+    insight_df = filtered_df.dropna(subset=[price_col]).copy()
+    insight_df[price_col] = pd.to_numeric(insight_df[price_col], errors="coerce")
+    insight_df = insight_df[insight_df[price_col] > 0].copy()
+
+    if insight_df.empty:
+        st.info("当前筛选没有可用的价格数据，请调整左侧区域筛选。")
+    else:
+        # 派生分段字段，把连续变量变成可对比的分组
+        insight_df["房龄段"] = pd.cut(
+            insight_df["房龄(年)"], bins=[-1, 5, 10, 15, 20, 200],
+            labels=["5年内", "6-10年", "11-15年", "16-20年", "20年以上"],
+        )
+        insight_df["面积段"] = pd.cut(
+            insight_df["建筑面积(㎡)"], bins=[0, 70, 90, 120, 150, 10000],
+            labels=["70㎡以下", "70-90㎡", "90-120㎡", "120-150㎡", "150㎡以上"],
+        )
+
+        factor = st.selectbox(
+            "选择要分析的因素",
+            ["行政区域", "装修", "楼层", "房龄段", "面积段"],
+            help="切换因素，查看该因素不同分组下的平均成交单价",
+        )
+
+        group = (
+            insight_df.dropna(subset=[factor])
+            .groupby(factor)[price_col].agg(["mean", "count"]).reset_index()
+        )
+        group = group[group["count"] >= 10]
+        # 装修与楼层按自然顺序展示，其他因素按均价从高到低
+        if factor == "装修":
+            order = ["毛坯", "简装", "精装"]
+        elif factor == "楼层":
+            order = ["低楼层", "中楼层", "高楼层"]
         else:
-            features = ["建筑面积", "行政区域", "房龄", "装修状况", "楼层"]
-            importance = [0.45, 0.25, 0.15, 0.10, 0.05]
-            chart_title = "特征对价格的贡献度（示意）"
-        fig2 = px.bar(
-            x=importance, y=features, orientation="h",
-            title=chart_title,
-            labels={"x": "重要性权重", "y": "特征"},
-            color=importance, color_continuous_scale="Blues",
-        )
-        fig2.update_layout(template="plotly_white", height=350, showlegend=False)
-        st.plotly_chart(fig2, width="stretch")
+            order = None
+        if order:
+            group = group[group[factor].isin(order)]
+            group[factor] = pd.Categorical(group[factor], categories=order, ordered=True)
+            group = group.sort_values(factor)
+        else:
+            group = group.sort_values("mean", ascending=False)
 
-    with col_b:
-        sample_df = filtered_df.sample(n=min(2000, len(filtered_df)), random_state=42)
-        fig3 = px.scatter(
-            sample_df, x="建筑面积(㎡)", y="挂牌单价(元/㎡)",
-            color="行政区域", size="挂牌总价(万)", opacity=0.6,
-            title="面积与单价分布（随机抽样 2000 条，气泡大小代表总价）",
+        overall = insight_df[price_col].mean()
+        top = group.loc[group["mean"].idxmax()]
+        bottom = group.loc[group["mean"].idxmin()]
+        gap_pct = (top["mean"] - bottom["mean"]) / max(bottom["mean"], 1) * 100
+
+        fig_factor = px.bar(
+            group, x=factor, y="mean",
+            text=[f"{v:,.0f}" for v in group["mean"]],
+            title=f"不同{factor}的均价对比（整体均价 {overall:,.0f} 元/㎡）",
+            labels={"mean": "平均单价(元/㎡)"},
+            color="mean", color_continuous_scale="Blues",
         )
-        fig3.update_layout(template="plotly_white", height=350)
-        st.plotly_chart(fig3, width="stretch")
+        fig_factor.update_traces(textposition="outside")
+        fig_factor.update_layout(
+            template="plotly_white", height=420, showlegend=False,
+            yaxis_range=[0, group["mean"].max() * 1.18],
+        )
+        st.plotly_chart(fig_factor, width="stretch")
+
+        st.info(
+            f"📌 **解读**：{factor} 中，**{top[factor]}** 均价最高（{top['mean']:,.0f} 元/㎡），"
+            f"**{bottom[factor]}** 最低（{bottom['mean']:,.0f} 元/㎡），"
+            f"两者相差 **{gap_pct:.1f}%**。"
+        )
+
+        st.markdown("---")
+        col_a, col_b = st.columns(2)
+        with col_a:
+            age_trend = (
+                insight_df.groupby("房龄(年)")[price_col]
+                .agg(["mean", "count"]).reset_index()
+            )
+            age_trend = age_trend[
+                (age_trend["房龄(年)"] <= 30) & (age_trend["count"] >= 20)
+            ]
+            if not age_trend.empty:
+                fig_age = px.line(
+                    age_trend, x="房龄(年)", y="mean", markers=True,
+                    title="房龄与单价趋势（房龄越大，单价越低）",
+                    labels={"mean": "平均单价(元/㎡)"},
+                )
+                fig_age.update_layout(template="plotly_white", height=340)
+                st.plotly_chart(fig_age, width="stretch")
+            else:
+                st.info("房龄样本不足，无法绘制趋势图。")
+
+        with col_b:
+            sample_box = insight_df.sample(n=min(3000, len(insight_df)), random_state=42)
+            fig_box = px.box(
+                sample_box, x="行政区域", y=price_col,
+                title="各行政区单价分布（抽样 3000 条）",
+                labels={price_col: "单价(元/㎡)"},
+            )
+            fig_box.update_layout(template="plotly_white", height=340)
+            st.plotly_chart(fig_box, width="stretch")
+
+        with st.expander("🤖 查看随机森林模型的量化重要性排名"):
+            st.write("上面的分组对比看「单价差多少」，这里给出模型量化后的「解释力权重」，两者互为印证。")
+            importance_map = importance_from_pack(model_pack)
+            if importance_map:
+                imp_df = pd.DataFrame({
+                    "特征": list(importance_map.keys()),
+                    "重要性": list(importance_map.values()),
+                }).sort_values("重要性", ascending=True)
+                fig_imp = px.bar(
+                    imp_df, x="重要性", y="特征", orientation="h",
+                    text=[f"{v:.1%}" for v in imp_df["重要性"]],
+                    title="特征对成交单价的贡献度（真实数据训练）",
+                    labels={"重要性": "重要性权重"},
+                    color="重要性", color_continuous_scale="Blues",
+                )
+                fig_imp.update_traces(textposition="outside")
+                fig_imp.update_layout(template="plotly_white", height=320, showlegend=False)
+                st.plotly_chart(fig_imp, width="stretch")
+            else:
+                st.write("模型不可用，无法计算量化重要性。")
 
 # --- Tab 3: 捡漏房源榜 ---
 with tab3:
