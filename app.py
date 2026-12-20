@@ -9,7 +9,8 @@ import streamlit as st
 st.set_page_config(page_title="成都二手房决策支持系统", layout="wide", page_icon="🏠")
 
 # ================= 数据与配置 =================
-DATA_PATH = "data/listings.csv"
+# 兼容两种存放位置：data/listings.csv（本地）与仓库根目录 listings.csv（Streamlit Cloud）
+DATA_CANDIDATES = ["data/listings.csv", "listings.csv"]
 
 # 成都 5+2 核心区 + 近郊，估价基准价仅作兜底，优先使用真实挂牌中位数
 DISTRICTS = ["锦江区", "青羊区", "武侯区", "成华区", "金牛区", "高新区", "天府新区", "郫都区"]
@@ -60,10 +61,11 @@ def normalize_data(raw):
 
 
 @st.cache_data
-def load_local_csv(path):
-    if os.path.exists(path):
-        return pd.read_csv(path)
-    return None
+def load_local_csv():
+    for path in DATA_CANDIDATES:
+        if os.path.exists(path):
+            return pd.read_csv(path), path
+    return None, None
 
 
 # ================= 侧边栏：数据入口与筛选 =================
@@ -71,7 +73,7 @@ st.sidebar.title("🔍 数据筛选")
 uploaded = st.sidebar.file_uploader(
     "上传真实数据 CSV（可选）",
     type=["csv"],
-    help="上传后本次会话立即使用，无需改仓库。字段格式与 crawler.py 生成的一致即可。",
+    help="上传后本次会话立即使用，无需改仓库。字段格式与 listings.csv 一致即可（支持英文列名）。",
 )
 
 data_source = ""
@@ -87,14 +89,14 @@ if uploaded is not None:
         st.sidebar.error(f"CSV 读取失败：{exc}，已回退到模拟数据。")
         df = None
 else:
-    local_raw = load_local_csv(DATA_PATH)
+    local_raw, found_path = load_local_csv()
     if local_raw is not None:
         df, error = normalize_data(local_raw)
         if error:
             st.sidebar.error(f"{error}，已回退到模拟数据。")
             df = None
         else:
-            data_source = f"仓库数据 {DATA_PATH}（{len(df)} 条）"
+            data_source = f"仓库数据 {found_path}（{len(df)} 条）"
     else:
         df = None
 
