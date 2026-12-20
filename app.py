@@ -3,7 +3,6 @@ import os
 import pandas as pd
 import numpy as np
 import plotly.express as px
-import plotly.graph_objects as go
 import streamlit as st
 
 try:
@@ -71,6 +70,23 @@ def load_local_csv():
     for path in DATA_CANDIDATES:
         if os.path.exists(path):
             return pd.read_csv(path), path
+    return None, None
+
+
+# 捡漏榜专用：历史成交样本（含挂牌+成交配对），与主挂牌数据分开加载
+DEALS_CANDIDATES = [
+    "data/deals_2017_sample.csv", "deals_2017_sample.csv",
+    "data/listings.csv", "listings.csv",
+]
+
+
+@st.cache_data
+def load_deals_sample():
+    for path in DEALS_CANDIDATES:
+        if os.path.exists(path):
+            d = pd.read_csv(path)
+            if "成交总价(万)" in d.columns:
+                return d, path
     return None, None
 
 
@@ -226,33 +242,34 @@ with tab1:
     col1, col2, col3, col4 = st.columns(4)
     col1.metric("当前筛选房源", f"{len(filtered_df)} 套")
     col2.metric("平均挂牌单价", f"{filtered_df['挂牌单价(元/㎡)'].mean():,.0f} 元/㎡")
+    col3.metric("挂牌单价中位数", f"{filtered_df['挂牌单价(元/㎡)'].median():,.0f} 元/㎡")
+    col4.metric("覆盖行政区", f"{filtered_df['行政区域'].nunique()} 个")
 
-    if has_deal:
-        col3.metric("平均成交单价", f"{filtered_df['成交单价(元/㎡)'].mean():,.0f} 元/㎡")
-        avg_discount = 100 - filtered_df["折价率(%)"].mean()
-        col4.metric("平均议价空间", f"{avg_discount:.2f}%", delta="挂牌价高于成交价", delta_color="inverse")
-    else:
-        col3.metric("平均成交单价", "—", help="真实挂牌数据不含逐套成交价")
-        col4.metric("平均议价空间", "—", help="成交即下架，无法取得同一套房源的挂牌与成交配对")
+    st.caption("口径说明：本页统计基于在售挂牌快照，挂牌价是卖家要价，不等同于最终成交价。")
 
     st.markdown("---")
-    st.subheader("各行政区挂牌与成交单价对比")
-    dist_stats = filtered_df.groupby("行政区域")[["挂牌单价(元/㎡)"]].mean().reset_index()
-
-    fig1 = go.Figure()
-    fig1.add_trace(go.Bar(
-        x=dist_stats["行政区域"], y=dist_stats["挂牌单价(元/㎡)"],
-        name="挂牌单价", marker_color="#636EFA",
-    ))
-    if has_deal:
-        deal_stats = filtered_df.groupby("行政区域")[["成交单价(元/㎡)"]].mean().reset_index()
-        fig1.add_trace(go.Bar(
-            x=deal_stats["行政区域"], y=deal_stats["成交单价(元/㎡)"],
-            name="成交单价", marker_color="#EF553B",
-        ))
-    fig1.update_layout(barmode="group", template="plotly_white", height=400,
-                       yaxis_title="元/㎡")
+    st.subheader("各行政区挂牌单价对比")
+    dist_stats = (
+        filtered_df.groupby("行政区域")[["挂牌单价(元/㎡)"]]
+        .mean().sort_values("挂牌单价(元/㎡)", ascending=False).reset_index()
+    )
+    fig1 = px.bar(
+        dist_stats, x="行政区域", y="挂牌单价(元/㎡)",
+        text=[f"{v:,.0f}" for v in dist_stats["挂牌单价(元/㎡)"]],
+        color="挂牌单价(元/㎡)", color_continuous_scale="Blues",
+    )
+    fig1.update_traces(textposition="outside")
+    fig1.update_layout(template="plotly_white", height=400, showlegend=False,
+                       yaxis_title="元/㎡", yaxis_range=[0, dist_stats["挂牌单价(元/㎡)"].max() * 1.18])
     st.plotly_chart(fig1, width="stretch")
+
+    fig_total = px.histogram(
+        filtered_df, x="挂牌总价(万)", nbins=30,
+        title="挂牌总价分布（看看主流价位在哪）",
+        labels={"挂牌总价(万)": "挂牌总价(万元)"},
+    )
+    fig_total.update_layout(template="plotly_white", height=320)
+    st.plotly_chart(fig_total, width="stretch")
 
 # --- Tab 2: 价格影响洞察 ---
 with tab2:
@@ -387,7 +404,8 @@ with tab2:
 # --- Tab 3: 捡漏房源榜 ---
 with tab3:
     st.subheader("💰 捡漏房源榜")
-    if not has_deal:
+    deals_df, deals_path = load_deals_sample()
+    if deals_df is None:
         st.write(
             "挂牌快照无逐套成交价，这里改用**同区域、同面积段挂牌单价偏低**的逻辑找性价比房源："
             "把每套房源与所在区、同面积段的中位数单价对比，低于中位数越多越值得关注。"
@@ -437,10 +455,17 @@ with tab3:
                 st.plotly_chart(fig_b, width="stretch")
     else:
         st.write(
-            "按议价空间排序，找出成交价相对挂牌价折让最多的房源。"
-            "议价空间 =（挂牌总价 − 成交总价）/ 挂牌总价。"
+            "本榜基于**历史真实成交样本**（2017 年链家成都逐套成交记录），按议价空间排序："
+            "议价空间 =（挂牌总价 − 成交总价）÷ 挂牌总价。"
+            "它演示的是「挂牌与成交之间通常有空间」这一分析方法，不是实时房源推荐。"
         )
-        bargain = filtered_df.dropna(subset=["成交总价(万)", "挂牌总价(万)"]).copy()
+        st.caption(f"数据来源：{deals_path} · 共 {len(deals_df):,} 条历史成交样本（与当前挂牌快照分开）")
+        common = set(selected_districts) & set(deals_df["行政区域"].dropna().unique())
+        if common and len(selected_districts) < len(available):
+            deals_view = deals_df[deals_df["行政区域"].isin(common)]
+        else:
+            deals_view = deals_df
+        bargain = deals_view.dropna(subset=["成交总价(万)", "挂牌总价(万)"]).copy()
         bargain["挂牌总价(万)"] = pd.to_numeric(bargain["挂牌总价(万)"], errors="coerce")
         bargain["成交总价(万)"] = pd.to_numeric(bargain["成交总价(万)"], errors="coerce")
         bargain = bargain[
