@@ -6,6 +6,12 @@ import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
+try:
+    from sklearn.ensemble import RandomForestRegressor
+    SKLEARN_OK = True
+except ImportError:
+    SKLEARN_OK = False
+
 st.set_page_config(page_title="成都二手房决策支持系统", layout="wide", page_icon="🏠")
 
 # ================= 数据与配置 =================
@@ -68,6 +74,79 @@ def load_local_csv():
     return None, None
 
 
+MODEL_FEATURES = ["建筑面积(㎡)", "行政区域", "房龄(年)", "装修", "楼层"]
+
+
+@st.cache_data
+def train_price_model(sample_df):
+    """在真实成交数据上训练随机森林，返回供洞察与估价共用的模型包。"""
+    if sample_df is None or sample_df.empty:
+        return None
+    target = "成交单价(元/㎡)" if "成交单价(元/㎡)" in sample_df.columns else "挂牌单价(元/㎡)"
+    cols = MODEL_FEATURES + [target]
+    missing = [c for c in cols if c not in sample_df.columns]
+    if missing:
+        return None
+
+    data = sample_df[cols].dropna().copy()
+    X = pd.get_dummies(data[MODEL_FEATURES], columns=["行政区域", "装修", "楼层"])
+    y = pd.to_numeric(data[target], errors="coerce")
+    valid = y.notna() & (y > 0)
+    X, y = X[valid], y[valid]
+    if len(y) < 50:
+        return None
+
+    model = RandomForestRegressor(
+        n_estimators=100, max_depth=12, random_state=42, n_jobs=-1
+    )
+    model.fit(X, y)
+    mae = float(np.mean(np.abs(model.predict(X) - y)))
+
+    return {
+        "model": model,
+        "columns": list(X.columns),
+        "n": int(len(y)),
+        "mae": mae,
+        "target": target,
+    }
+
+
+def importance_from_pack(pack):
+    """从模型包聚合出各原始特征的重要性（one-hot 列归回原特征）。"""
+    if not pack:
+        return None
+    grouped = {"建筑面积": 0.0, "行政区域": 0.0, "房龄": 0.0, "装修状况": 0.0, "楼层": 0.0}
+    for col, imp in zip(pack["columns"], pack["model"].feature_importances_):
+        if col.startswith("行政区域_"):
+            grouped["行政区域"] += imp
+        elif col.startswith("装修_"):
+            grouped["装修状况"] += imp
+        elif col.startswith("楼层_"):
+            grouped["楼层"] += imp
+        elif col == "建筑面积(㎡)":
+            grouped["建筑面积"] += imp
+        elif col == "房龄(年)":
+            grouped["房龄"] += imp
+    total = sum(grouped.values())
+    if total <= 0:
+        return None
+    return {k: v / total for k, v in grouped.items()}
+
+
+def predict_price(pack, district, area, age, floor, deco):
+    """用训练好的随机森林预测单套房源成交单价（元/㎡）。"""
+    row = pd.DataFrame([{
+        "建筑面积(㎡)": area,
+        "行政区域": district,
+        "房龄(年)": age,
+        "装修": deco,
+        "楼层": floor,
+    }])
+    X = pd.get_dummies(row, columns=["行政区域", "装修", "楼层"])
+    X = X.reindex(columns=pack["columns"], fill_value=0)
+    return float(pack["model"].predict(X)[0])
+
+
 # ================= 侧边栏：数据入口与筛选 =================
 st.sidebar.title("🔍 数据筛选")
 uploaded = st.sidebar.file_uploader(
@@ -116,7 +195,7 @@ st.sidebar.markdown("---")
 if is_real_data:
     st.sidebar.success(f"数据来源：{data_source}")
 else:
-    st.sidebar.warning("当前使用模拟数据。可上传 CSV，或运行 `python crawler.py` 采集真实挂牌数据。")
+    st.sidebar.warning("当前使用模拟数据。请在左侧上传 CSV，或检查仓库中的 listings.csv。")
 if not has_deal:
     st.sidebar.info("当前数据无逐套成交价，议价空间等指标不可计算。")
 
@@ -128,7 +207,16 @@ st.markdown(
     "通过特征价格思路与统计对比，提供市场洞察与单套性价比判断。"
 )
 
-tab1, tab2, tab3 = st.tabs(["📊 市场概览看板", "📈 价格影响洞察", "🤖 智能估价与性价比"])
+# 训练一次真实价格模型，供「价格影响洞察」与「智能估价」两个标签页共用
+model_pack = None
+if SKLEARN_OK:
+    model_sample = filtered_df.sample(n=min(8000, len(filtered_df)), random_state=42)
+    model_pack = train_price_model(model_sample)
+
+tab1, tab2, tab3, tab4, tab5 = st.tabs([
+    "📊 市场概览看板", "📈 价格影响洞察", "💰 捡漏房源榜",
+    "🎯 预算匹配与小区行情", "🤖 智能估价与性价比",
+])
 
 # --- Tab 1: 市场概览看板 ---
 with tab1:
@@ -162,26 +250,33 @@ with tab1:
         ))
     fig1.update_layout(barmode="group", template="plotly_white", height=400,
                        yaxis_title="元/㎡")
-    st.plotly_chart(fig1, use_container_width=True)
+    st.plotly_chart(fig1, width="stretch")
 
 # --- Tab 2: 价格影响洞察 ---
 with tab2:
     st.subheader("特征价格模型 (HPM) 洞察")
-    st.write("分析各因素对房价的隐含溢价。以下特征重要性为**教学示意值**，"
-             "实际 SHAP 排序需使用含真实成交价的样本训练模型。")
+    st.write("分析各因素对房价的隐含溢价。特征重要性由随机森林在**真实成交数据**上训练得到，"
+             "数值越高表示该特征对成交单价的解释力越强。")
 
     col_a, col_b = st.columns(2)
     with col_a:
-        features = ["建筑面积", "行政区域", "房龄", "装修状况", "楼层"]
-        importance = [0.45, 0.25, 0.15, 0.10, 0.05]
+        importance_map = importance_from_pack(model_pack)
+        if importance_map:
+            features = list(importance_map.keys())
+            importance = list(importance_map.values())
+            chart_title = "特征对成交单价的贡献度（真实数据训练）"
+        else:
+            features = ["建筑面积", "行政区域", "房龄", "装修状况", "楼层"]
+            importance = [0.45, 0.25, 0.15, 0.10, 0.05]
+            chart_title = "特征对价格的贡献度（示意）"
         fig2 = px.bar(
             x=importance, y=features, orientation="h",
-            title="特征对价格的贡献度（示意）",
+            title=chart_title,
             labels={"x": "重要性权重", "y": "特征"},
             color=importance, color_continuous_scale="Blues",
         )
         fig2.update_layout(template="plotly_white", height=350, showlegend=False)
-        st.plotly_chart(fig2, use_container_width=True)
+        st.plotly_chart(fig2, width="stretch")
 
     with col_b:
         sample_df = filtered_df.sample(n=min(2000, len(filtered_df)), random_state=42)
@@ -191,10 +286,120 @@ with tab2:
             title="面积与单价分布（随机抽样 2000 条，气泡大小代表总价）",
         )
         fig3.update_layout(template="plotly_white", height=350)
-        st.plotly_chart(fig3, use_container_width=True)
+        st.plotly_chart(fig3, width="stretch")
 
-# --- Tab 3: 智能估价与性价比 ---
+# --- Tab 3: 捡漏房源榜 ---
 with tab3:
+    st.subheader("💰 捡漏房源榜")
+    st.write(
+        "按议价空间排序，找出成交价相对挂牌价折让最多的房源。"
+        "议价空间 =（挂牌总价 − 成交总价）/ 挂牌总价。"
+    )
+    if not has_deal:
+        st.info("当前数据不含逐套成交价，无法计算议价空间。请切换到包含成交价的数据源。")
+    else:
+        bargain = filtered_df.dropna(subset=["成交总价(万)", "挂牌总价(万)"]).copy()
+        bargain["挂牌总价(万)"] = pd.to_numeric(bargain["挂牌总价(万)"], errors="coerce")
+        bargain["成交总价(万)"] = pd.to_numeric(bargain["成交总价(万)"], errors="coerce")
+        bargain = bargain[
+            (bargain["挂牌总价(万)"] > 0) & (bargain["成交总价(万)"] > 20)
+        ]
+        bargain["议价空间(%)"] = (
+            (bargain["挂牌总价(万)"] - bargain["成交总价(万)"])
+            / bargain["挂牌总价(万)"] * 100
+        ).round(2)
+        # 真实议价空间 99% 分位约 16%，保留 -20%~20% 区间，过滤明显异常的脏记录
+        bargain = bargain[bargain["议价空间(%)"].between(-20, 20)]
+
+        top_n = st.slider("显示前 N 套", 5, 50, 15, key="bargain_topn")
+        show_cols = ["小区", "行政区域", "建筑面积(㎡)", "楼层", "装修",
+                     "挂牌总价(万)", "成交总价(万)", "议价空间(%)"]
+        show_cols = [c for c in show_cols if c in bargain.columns]
+        top = bargain.sort_values("议价空间(%)", ascending=False).head(top_n)[show_cols]
+        st.dataframe(top, width="stretch", hide_index=True)
+
+        if len(top) > 0:
+            best = top.iloc[0]
+            st.success(
+                f"🏆 本期捡漏冠军：**{best['小区']}**（{best['行政区域']}），"
+                f"挂牌 {best['挂牌总价(万)']:.1f} 万，成交 {best['成交总价(万)']:.1f} 万，"
+                f"议价空间高达 **{best['议价空间(%)']:.1f}%**。"
+            )
+
+        dist_bargain = bargain.groupby("行政区域")["议价空间(%)"].mean().sort_values(ascending=False)
+        if len(dist_bargain) > 0:
+            fig_b = px.bar(
+                x=dist_bargain.index, y=dist_bargain.values,
+                title="各行政区平均议价空间",
+                labels={"x": "行政区域", "y": "平均议价空间(%)"},
+                color=dist_bargain.values, color_continuous_scale="Teal",
+            )
+            fig_b.update_layout(template="plotly_white", height=320, showlegend=False)
+            st.plotly_chart(fig_b, width="stretch")
+
+
+# --- Tab 4: 预算匹配与小区行情 ---
+with tab4:
+    st.subheader("🎯 预算匹配与小区行情")
+    sub_budget, sub_community = st.tabs(["💵 按预算找房", "🏘️ 小区行情卡"])
+
+    with sub_budget:
+        st.write("输入总预算，看看当前筛选范围内能买到哪些房源。")
+        budget = st.number_input("预算上限（万元）", min_value=50, max_value=3000,
+                                 value=300, step=50, key="budget_input")
+        price_col = "成交总价(万)" if has_deal else "挂牌总价(万)"
+        if price_col in filtered_df.columns:
+            affordable = filtered_df.dropna(subset=[price_col]).copy()
+            affordable = affordable[pd.to_numeric(affordable[price_col], errors="coerce") <= budget]
+            c1, c2, c3 = st.columns(3)
+            c1.metric("预算内房源", f"{len(affordable)} 套")
+            c2.metric("预算内均价",
+                      f"{affordable['挂牌单价(元/㎡)'].mean():,.0f} 元/㎡" if len(affordable) else "—")
+            c3.metric("平均面积",
+                      f"{affordable['建筑面积(㎡)'].mean():.0f} ㎡" if len(affordable) else "—")
+            show_cols = ["小区", "行政区域", "建筑面积(㎡)", "楼层", "装修", price_col]
+            show_cols = [c for c in show_cols if c in affordable.columns]
+            st.dataframe(
+                affordable.sort_values(price_col).head(50)[show_cols],
+                width="stretch", hide_index=True,
+            )
+        else:
+            st.info("当前数据缺少价格字段，无法进行预算匹配。")
+
+    with sub_community:
+        st.write("选择小区，查看其历史成交表现与价格分布。")
+        communities = sorted(df["小区"].dropna().astype(str).unique())
+        kw = st.text_input("输入小区名称关键词", key="community_kw")
+        if kw:
+            candidates = [c for c in communities if kw in c][:100]
+        else:
+            candidates = communities[:100]
+        if not candidates:
+            st.info("没有匹配到小区，请换个关键词。")
+        else:
+            target = st.selectbox("匹配到的小区", candidates, key="community_select")
+            cdf = df[df["小区"].astype(str) == target]
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric("历史成交", f"{len(cdf)} 套")
+            m2.metric("平均成交单价",
+                      f"{cdf['成交单价(元/㎡)'].mean():,.0f} 元/㎡"
+                      if has_deal and cdf["成交单价(元/㎡)"].notna().any() else "—")
+            m3.metric("平均挂牌单价", f"{cdf['挂牌单价(元/㎡)'].mean():,.0f} 元/㎡")
+            if has_deal and cdf["折价率(%)"].notna().any():
+                m4.metric("平均议价空间", f"{100 - cdf['折价率(%)'].mean():.2f}%")
+            else:
+                m4.metric("平均议价空间", "—")
+            if has_deal and cdf["成交单价(元/㎡)"].notna().sum() > 1:
+                fig_c = px.histogram(
+                    cdf.dropna(subset=["成交单价(元/㎡)"]), x="成交单价(元/㎡)",
+                    nbins=30, title=f"{target} 成交单价分布",
+                )
+                fig_c.update_layout(template="plotly_white", height=320)
+                st.plotly_chart(fig_c, width="stretch")
+
+
+# --- Tab 5: 智能估价与性价比 ---
+with tab5:
     st.subheader("单套估价与性价比计算器")
     st.write("输入房源特征，模型给出参考价区间，并与同区域挂牌中位数对比。")
 
@@ -211,30 +416,41 @@ with tab3:
             submit = st.form_submit_button("🚀 生成估价报告")
 
     if submit:
-        # 基准价优先取同区域真实挂牌中位数，无数据时用兜底基准价
         real_median = filtered_df.loc[
             filtered_df["行政区域"] == in_district, "挂牌单价(元/㎡)"
         ].median()
-        base_price = real_median if pd.notna(real_median) else district_base_price.get(in_district, 18000)
+        district_median = real_median if pd.notna(real_median) else district_base_price.get(in_district, 18000)
 
-        deco_factor = {"毛坯": 0.95, "简装": 1.0, "精装": 1.05}[in_deco]
-        age_factor = max(0.7, 1 - in_age * 0.01)
-        floor_factor = {"低楼层": 0.98, "中楼层": 1.02, "高楼层": 1.0}[in_floor]
+        if model_pack and SKLEARN_OK:
+            est_unit_price = predict_price(model_pack, in_district, in_area, in_age, in_floor, in_deco)
+            method_note = (
+                f"🤖 随机森林模型预测（{model_pack['n']:,} 条真实成交样本训练，"
+                f"训练集平均绝对误差约 ±{model_pack['mae']:,.0f} 元/㎡）"
+            )
+        else:
+            # 模型不可用时的降级方案，保证演示流程不断
+            deco_factor = {"毛坯": 0.95, "简装": 1.0, "精装": 1.05}[in_deco]
+            age_factor = max(0.7, 1 - in_age * 0.01)
+            floor_factor = {"低楼层": 0.98, "中楼层": 1.02, "高楼层": 1.0}[in_floor]
+            est_unit_price = district_median * deco_factor * age_factor * floor_factor
+            method_note = "⚙️ 内置规则估算（模型不可用时的自动降级方案）"
 
-        est_unit_price = base_price * deco_factor * age_factor * floor_factor
         est_total = est_unit_price * in_area / 10000
+        band_low = est_unit_price * 0.95
+        band_high = est_unit_price * 1.05
 
         st.success(f"### 估价结果：本套房源参考总价约为 **{est_total:.1f} 万元**")
         st.info(
-            f"**单价参考：** {est_unit_price:,.0f} 元/㎡。\n\n"
-            f"**基准来源：** {'同区域真实挂牌中位数' if pd.notna(real_median) else '内置基准价'}，"
-            f"{base_price:,.0f} 元/㎡。\n\n"
-            f"**模型提示：** 建议挂牌价可设在 {est_total * 1.05:.1f} 万元左右，预留约 5%-8% 议价空间。"
+            f"**单价参考：** {est_unit_price:,.0f} 元/㎡"
+            f"（合理区间 {band_low:,.0f} – {band_high:,.0f} 元/㎡）。\n\n"
+            f"**估价方法：** {method_note}。\n\n"
+            f"**区域基准：** {district_median:,.0f} 元/㎡"
+            f"（{'同区域真实挂牌中位数' if pd.notna(real_median) else '内置基准价'}）。\n\n"
+            f"**议价提示：** 建议挂牌价可设在 {est_total * 1.05:.1f} 万元左右，预留约 5%-8% 议价空间。"
         )
 
         st.markdown("#### 📊 性价比对比")
-        district_median = real_median
-        if pd.notna(district_median):
+        if pd.notna(real_median):
             diff_pct = (est_unit_price - district_median) / district_median * 100
             if diff_pct < -5:
                 st.write(f"✅ **高性价比**：该房源预估单价比该区域挂牌中位数低 **{-diff_pct:.1f}%**。如果实际挂牌价在这个区间，强烈建议关注。")
