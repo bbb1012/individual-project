@@ -49,43 +49,78 @@ def simulated_data():
     return df
 
 
+def normalize_data(raw):
+    """重命名列并校验必需字段；返回 (df, 错误信息)。"""
+    df = raw.rename(columns=COLUMN_ALIASES)
+    required = ["小区", "行政区域", "建筑面积(㎡)", "装修", "挂牌单价(元/㎡)", "挂牌总价(万)"]
+    missing = [c for c in required if c not in df.columns]
+    if missing:
+        return None, f"数据缺少字段：{missing}"
+    return df, None
+
+
 @st.cache_data
-def load_data():
-    if os.path.exists(DATA_PATH):
-        df = pd.read_csv(DATA_PATH)
-        df = df.rename(columns=COLUMN_ALIASES)
-        required = ["小区", "行政区域", "建筑面积(㎡)", "装修", "挂牌单价(元/㎡)", "挂牌总价(万)"]
-        missing = [c for c in required if c not in df.columns]
-        if missing:
-            st.sidebar.error(f"数据文件缺少字段：{missing}，已回退到模拟数据。")
-            return simulated_data(), False
-        return df, True
-    return simulated_data(), False
+def load_local_csv(path):
+    if os.path.exists(path):
+        return pd.read_csv(path)
+    return None
 
 
-df, is_real_data = load_data()
+# ================= 侧边栏：数据入口与筛选 =================
+st.sidebar.title("🔍 数据筛选")
+uploaded = st.sidebar.file_uploader(
+    "上传真实数据 CSV（可选）",
+    type=["csv"],
+    help="上传后本次会话立即使用，无需改仓库。字段格式与 crawler.py 生成的一致即可。",
+)
+
+data_source = ""
+if uploaded is not None:
+    try:
+        df, error = normalize_data(pd.read_csv(uploaded))
+        if error:
+            st.sidebar.error(f"{error}，已回退到模拟数据。")
+            df = None
+        else:
+            data_source = f"页面上传的数据（{len(df)} 条）"
+    except Exception as exc:
+        st.sidebar.error(f"CSV 读取失败：{exc}，已回退到模拟数据。")
+        df = None
+else:
+    local_raw = load_local_csv(DATA_PATH)
+    if local_raw is not None:
+        df, error = normalize_data(local_raw)
+        if error:
+            st.sidebar.error(f"{error}，已回退到模拟数据。")
+            df = None
+        else:
+            data_source = f"仓库数据 {DATA_PATH}（{len(df)} 条）"
+    else:
+        df = None
+
+is_real_data = df is not None
+if df is None:
+    df = simulated_data()
 
 # 真实挂牌数据通常不含逐套成交价，相关指标需要降级显示
 has_deal = ("成交总价(万)" in df.columns
             and df["成交总价(万)"].notna().any())
 
-# ================= 侧边栏筛选 =================
-st.sidebar.title("🔍 数据筛选")
 available = sorted(df["行政区域"].dropna().unique())
 selected_districts = st.sidebar.multiselect("选择行政区域", available, default=available)
 filtered_df = df[df["行政区域"].isin(selected_districts)]
 
 st.sidebar.markdown("---")
 if is_real_data:
-    st.sidebar.success(f"数据来源：本地真实数据 {DATA_PATH}（{len(df)} 条）")
+    st.sidebar.success(f"数据来源：{data_source}")
 else:
-    st.sidebar.warning("当前使用模拟数据。运行 `python crawler.py` 采集真实挂牌数据。")
+    st.sidebar.warning("当前使用模拟数据。可上传 CSV，或运行 `python crawler.py` 采集真实挂牌数据。")
 if not has_deal:
     st.sidebar.info("当前数据无逐套成交价，议价空间等指标不可计算。")
 
 # ================= 主页面 =================
 st.title("🏠 成都二手房价格影响因素分析与购房决策支持系统")
-source_note = "真实挂牌数据（本地 CSV）" if is_real_data else "模拟数据（演示用）"
+source_note = data_source if is_real_data else "模拟数据（演示用）"
 st.markdown(
     f"本系统当前基于 **{len(df):,} 条**成都二手房记录（{source_note}），"
     "通过特征价格思路与统计对比，提供市场洞察与单套性价比判断。"

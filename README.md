@@ -15,7 +15,9 @@ python crawler.py --demo --out data/listings.csv
 streamlit run app.py
 ```
 
-应用启动后，左侧栏会显示当前数据来源。若 `data/listings.csv` 不存在，会自动回退到内置的 500 条模拟数据。
+应用启动后，左侧栏会显示当前数据来源，数据优先级为：**页面上传的 CSV > 仓库 `data/listings.csv` > 内置模拟数据**。
+
+在 Streamlit Cloud 等云端环境，若 CSV 没有提交到仓库，可直接点左侧栏的「上传真实数据 CSV」选择本地文件，本次会话立即生效，无需重新部署。上传的字段格式与 `crawler.py` 生成的一致即可（也支持英文列名，会自动映射）。
 
 ## 真实数据怎么来（课程作业适用）
 
