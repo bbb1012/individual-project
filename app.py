@@ -182,10 +182,11 @@ with tab2:
         st.plotly_chart(fig2, use_container_width=True)
 
     with col_b:
+        sample_df = filtered_df.sample(n=min(2000, len(filtered_df)), random_state=42)
         fig3 = px.scatter(
-            filtered_df, x="建筑面积(㎡)", y="挂牌单价(元/㎡)",
+            sample_df, x="建筑面积(㎡)", y="挂牌单价(元/㎡)",
             color="行政区域", size="挂牌总价(万)", opacity=0.6,
-            title="面积与单价分布（气泡大小代表总价）",
+            title="面积与单价分布（随机抽样 2000 条，气泡大小代表总价）",
         )
         fig3.update_layout(template="plotly_white", height=350)
         st.plotly_chart(fig3, use_container_width=True)
