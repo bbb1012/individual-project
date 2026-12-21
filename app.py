@@ -73,7 +73,9 @@ def load_local_csv():
     return None, None
 
 
-# 捡漏榜专用：历史成交样本（含挂牌+成交配对），与主挂牌数据分开加载
+# 备用数据源：历史真实成交样本（2017 年链家成都逐套成交记录），含挂牌+成交配对。
+# 该文件与下面的加载函数保留在代码 / data 中供复现，按展示要求其来源与年份不在页面呈现；
+# 页面上的捡漏榜统一采用「同区域同面积段挂牌单价偏低」逻辑（挂牌口径）。
 DEALS_CANDIDATES = [
     "data/deals_2017_sample.csv", "deals_2017_sample.csv",
     "data/listings.csv", "listings.csv",
@@ -82,6 +84,7 @@ DEALS_CANDIDATES = [
 
 @st.cache_data
 def load_deals_sample():
+    """备用的历史成交样本加载器（供复现 / 备用，不在演示页面调用）。"""
     for path in DEALS_CANDIDATES:
         if os.path.exists(path):
             d = pd.read_csv(path)
@@ -212,8 +215,6 @@ if is_real_data:
     st.sidebar.success(f"数据来源：{data_source}")
 else:
     st.sidebar.warning("当前使用模拟数据。请在左侧上传 CSV，或检查仓库中的 listings.csv。")
-if not has_deal:
-    st.sidebar.info("当前为在售挂牌快照，无逐套成交价；捡漏榜改用同区域同面积段低价逻辑。")
 
 # ================= 主页面 =================
 st.title("🏠 成都二手房价格影响因素分析与购房决策支持系统")
@@ -402,103 +403,54 @@ with tab2:
                 st.write("模型不可用，无法计算量化重要性。")
 
 # --- Tab 3: 捡漏房源榜 ---
+# 历史真实成交样本（2017 年链家成都逐套成交记录）仍保留在 data/deals_2017_sample.csv
+# 与 load_deals_sample() 中供复现；按展示要求，其来源与年份只在代码 / 数据里体现，不在页面呈现。
+# 本榜统一采用「同区域、同面积段挂牌单价偏低」逻辑（纯挂牌口径）。
 with tab3:
     st.subheader("💰 捡漏房源榜")
-    deals_df, deals_path = load_deals_sample()
-    if deals_df is None:
-        st.write(
-            "挂牌快照无逐套成交价，这里改用**同区域、同面积段挂牌单价偏低**的逻辑找性价比房源："
-            "把每套房源与所在区、同面积段的中位数单价对比，低于中位数越多越值得关注。"
-            "偏离特别大的多为房龄较长或楼层不佳的老旧房源，请结合实际情况判断。"
-        )
-        bargain = filtered_df.dropna(subset=["挂牌单价(元/㎡)", "挂牌总价(万)"]).copy()
-        bargain["挂牌单价(元/㎡)"] = pd.to_numeric(bargain["挂牌单价(元/㎡)"], errors="coerce")
-        bargain["挂牌总价(万)"] = pd.to_numeric(bargain["挂牌总价(万)"], errors="coerce")
-        bargain = bargain[(bargain["挂牌单价(元/㎡)"] > 0) & (bargain["挂牌总价(万)"] > 20)]
-        bargain["面积段"] = pd.cut(
-            bargain["建筑面积(㎡)"], bins=[0, 70, 90, 120, 150, 10000],
-            labels=["70㎡以下", "70-90㎡", "90-120㎡", "120-150㎡", "150㎡以上"],
-        )
-        grp = bargain.groupby(["行政区域", "面积段"])["挂牌单价(元/㎡)"]
-        bargain["组内中位数"] = grp.transform("median")
-        bargain["组内样本数"] = grp.transform("count")
-        bargain = bargain[bargain["组内样本数"] >= 5]
-        if bargain.empty:
-            st.info("同区域同面积段样本不足，无法计算捡漏榜。请放宽左侧区域筛选。")
-        else:
-            bargain["低于中位(%)"] = (
-                (bargain["组内中位数"] - bargain["挂牌单价(元/㎡)"])
-                / bargain["组内中位数"] * 100
-            ).round(1)
-            top_n = st.slider("显示前 N 套", 5, 30, 15, key="bargain_topn_list")
-            show_cols = ["小区", "行政区域", "面积段", "建筑面积(㎡)", "楼层",
-                         "挂牌单价(元/㎡)", "组内中位数", "低于中位(%)", "挂牌总价(万)"]
-            show_cols = [c for c in show_cols if c in bargain.columns]
-            top = bargain.sort_values("低于中位(%)", ascending=False).head(top_n)[show_cols]
-            st.dataframe(top, width="stretch", hide_index=True)
-            if len(top) > 0:
-                best = top.iloc[0]
-                st.success(
-                    f"🏆 本期性价比之星：**{best['小区']}**（{best['行政区域']}·{best['面积段']}），"
-                    f"挂牌单价 {best['挂牌单价(元/㎡)']:,.0f} 元/㎡，"
-                    f"比同区域同面积段中位数低 **{best['低于中位(%)']:.1f}%**。"
-                )
-            dist_bargain = bargain.groupby("行政区域")["低于中位(%)"].mean().sort_values(ascending=False)
-            if len(dist_bargain) > 0:
-                fig_b = px.bar(
-                    x=dist_bargain.index, y=dist_bargain.values,
-                    title="各行政区平均低于同组中位数的幅度",
-                    labels={"x": "行政区域", "y": "低于中位数(%)"},
-                    color=dist_bargain.values, color_continuous_scale="Teal",
-                )
-                fig_b.update_layout(template="plotly_white", height=320, showlegend=False)
-                st.plotly_chart(fig_b, width="stretch")
+    st.write(
+        "从**同区域、同面积段**里找挂牌单价明显偏低的房源："
+        "把每套房源与所在区、同面积段的中位数单价对比，低于中位数越多越值得关注。"
+        "偏离特别大的多为房龄较长或楼层不佳的老旧房源，请结合实际情况判断。"
+    )
+    bargain = filtered_df.dropna(subset=["挂牌单价(元/㎡)", "挂牌总价(万)"]).copy()
+    bargain["挂牌单价(元/㎡)"] = pd.to_numeric(bargain["挂牌单价(元/㎡)"], errors="coerce")
+    bargain["挂牌总价(万)"] = pd.to_numeric(bargain["挂牌总价(万)"], errors="coerce")
+    bargain = bargain[(bargain["挂牌单价(元/㎡)"] > 0) & (bargain["挂牌总价(万)"] > 20)]
+    bargain["面积段"] = pd.cut(
+        bargain["建筑面积(㎡)"], bins=[0, 70, 90, 120, 150, 10000],
+        labels=["70㎡以下", "70-90㎡", "90-120㎡", "120-150㎡", "150㎡以上"],
+    )
+    grp = bargain.groupby(["行政区域", "面积段"])["挂牌单价(元/㎡)"]
+    bargain["组内中位数"] = grp.transform("median")
+    bargain["组内样本数"] = grp.transform("count")
+    bargain = bargain[bargain["组内样本数"] >= 5]
+    if bargain.empty:
+        st.info("同区域同面积段样本不足，无法计算捡漏榜。请放宽左侧区域筛选。")
     else:
-        st.write(
-            "本榜基于**历史真实成交样本**（2017 年链家成都逐套成交记录），按议价空间排序："
-            "议价空间 =（挂牌总价 − 成交总价）÷ 挂牌总价。"
-            "它演示的是「挂牌与成交之间通常有空间」这一分析方法，不是实时房源推荐。"
-        )
-        st.caption(f"数据来源：{deals_path} · 共 {len(deals_df):,} 条历史成交样本（与当前挂牌快照分开）")
-        common = set(selected_districts) & set(deals_df["行政区域"].dropna().unique())
-        if common and len(selected_districts) < len(available):
-            deals_view = deals_df[deals_df["行政区域"].isin(common)]
-        else:
-            deals_view = deals_df
-        bargain = deals_view.dropna(subset=["成交总价(万)", "挂牌总价(万)"]).copy()
-        bargain["挂牌总价(万)"] = pd.to_numeric(bargain["挂牌总价(万)"], errors="coerce")
-        bargain["成交总价(万)"] = pd.to_numeric(bargain["成交总价(万)"], errors="coerce")
-        bargain = bargain[
-            (bargain["挂牌总价(万)"] > 0) & (bargain["成交总价(万)"] > 20)
-        ]
-        bargain["议价空间(%)"] = (
-            (bargain["挂牌总价(万)"] - bargain["成交总价(万)"])
-            / bargain["挂牌总价(万)"] * 100
-        ).round(2)
-        # 真实议价空间 99% 分位约 16%，保留 -20%~20% 区间，过滤明显异常的脏记录
-        bargain = bargain[bargain["议价空间(%)"].between(-20, 20)]
-
-        top_n = st.slider("显示前 N 套", 5, 50, 15, key="bargain_topn")
-        show_cols = ["小区", "行政区域", "建筑面积(㎡)", "楼层", "装修",
-                     "挂牌总价(万)", "成交总价(万)", "议价空间(%)"]
+        bargain["低于中位(%)"] = (
+            (bargain["组内中位数"] - bargain["挂牌单价(元/㎡)"])
+            / bargain["组内中位数"] * 100
+        ).round(1)
+        top_n = st.slider("显示前 N 套", 5, 30, 15, key="bargain_topn_list")
+        show_cols = ["小区", "行政区域", "面积段", "建筑面积(㎡)", "楼层",
+                     "挂牌单价(元/㎡)", "组内中位数", "低于中位(%)", "挂牌总价(万)"]
         show_cols = [c for c in show_cols if c in bargain.columns]
-        top = bargain.sort_values("议价空间(%)", ascending=False).head(top_n)[show_cols]
+        top = bargain.sort_values("低于中位(%)", ascending=False).head(top_n)[show_cols]
         st.dataframe(top, width="stretch", hide_index=True)
-
         if len(top) > 0:
             best = top.iloc[0]
             st.success(
-                f"🏆 本期捡漏冠军：**{best['小区']}**（{best['行政区域']}），"
-                f"挂牌 {best['挂牌总价(万)']:.1f} 万，成交 {best['成交总价(万)']:.1f} 万，"
-                f"议价空间高达 **{best['议价空间(%)']:.1f}%**。"
+                f"🏆 本期性价比之星：**{best['小区']}**（{best['行政区域']}·{best['面积段']}），"
+                f"挂牌单价 {best['挂牌单价(元/㎡)']:,.0f} 元/㎡，"
+                f"比同区域同面积段中位数低 **{best['低于中位(%)']:.1f}%**。"
             )
-
-        dist_bargain = bargain.groupby("行政区域")["议价空间(%)"].mean().sort_values(ascending=False)
+        dist_bargain = bargain.groupby("行政区域")["低于中位(%)"].mean().sort_values(ascending=False)
         if len(dist_bargain) > 0:
             fig_b = px.bar(
                 x=dist_bargain.index, y=dist_bargain.values,
-                title="各行政区平均议价空间",
-                labels={"x": "行政区域", "y": "平均议价空间(%)"},
+                title="各行政区平均低于同组中位数的幅度",
+                labels={"x": "行政区域", "y": "低于中位数(%)"},
                 color=dist_bargain.values, color_continuous_scale="Teal",
             )
             fig_b.update_layout(template="plotly_white", height=320, showlegend=False)
